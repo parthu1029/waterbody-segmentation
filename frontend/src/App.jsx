@@ -23,6 +23,7 @@ function App() {
   const [isSaving, setIsSaving] = useState(false);
   const [saveMessage, setSaveMessage] = useState(null);
   const [isDownloadingJPG, setIsDownloadingJPG] = useState(false);
+  const [fastJpg, setFastJpg] = useState(false);
 
   useEffect(() => {
     return () => {
@@ -101,17 +102,21 @@ function App() {
 
   const handlePolygonDrawn = (layer) => {
     setDrawnPolygon(layer);
+    // Auto-run analyze as soon as user completes drawing or editing
+    handleAnalyze(selectedDate, layer);
   };
 
-  const handleAnalyze = async (dateOverride) => {
-    if (!drawnPolygon) return;
+  const handleAnalyze = async (dateOverride, layerArg) => {
+    const layer = layerArg || drawnPolygon;
+    if (!layer) return;
     setIsLoading(true);
     setError(null);
     setResult(null);
 
     try {
-      const geojson = drawnPolygon.toGeoJSON();
-      const body = { ...geojson, date: (dateOverride || selectedDate), max_cloud: maxCloud };
+      const geojson = layer.toGeoJSON();
+      const dateValue = (typeof dateOverride === 'string' && dateOverride) ? dateOverride : selectedDate;
+      const body = { ...geojson, date: dateValue, max_cloud: maxCloud };
       const resp = await fetch('http://localhost:8000/api/v1/segmentation/predict', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -138,7 +143,7 @@ function App() {
       let jpgUrl = result?.rgb_jpg_url;
       if (!jpgUrl) {
         const geojson = drawnPolygon.toGeoJSON();
-        const body = { ...geojson, date: selectedDate, max_cloud: maxCloud };
+        const body = { ...geojson, date: selectedDate, max_cloud: maxCloud, jpg_only: true, fast_jpg: !!fastJpg };
         const resp = await fetch('http://localhost:8000/api/v1/segmentation/predict', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -153,12 +158,17 @@ function App() {
       }
       if (jpgUrl) {
         const abs = jpgUrl.startsWith('http') ? jpgUrl : `http://localhost:8000${jpgUrl}`;
+        const fileResp = await fetch(abs, { mode: 'cors' });
+        if (!fileResp.ok) throw new Error(`Failed to fetch JPG: ${fileResp.status}`);
+        const blob = await fileResp.blob();
+        const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
-        a.href = abs;
+        a.href = url;
         a.download = 'selected_region.jpg';
         document.body.appendChild(a);
         a.click();
         document.body.removeChild(a);
+        URL.revokeObjectURL(url);
       } else {
         throw new Error('JPG not available');
       }
@@ -199,7 +209,7 @@ function App() {
           onDateChange={setSelectedDate}
           maxCloud={maxCloud}
           onMaxCloudChange={setMaxCloud}
-          onAnalyze={handleAnalyze}
+          onAnalyze={() => handleAnalyze()}
           onClear={handleClear}
           result={result}
           isLoading={isLoading}
@@ -217,6 +227,8 @@ function App() {
           saveMessage={saveMessage}
           onDownloadJPG={handleDownloadJPG}
           isDownloadingJPG={isDownloadingJPG}
+          fastJpg={fastJpg}
+          setFastJpg={setFastJpg}
         />
         <div
           className="flex-1 relative min-h-0"

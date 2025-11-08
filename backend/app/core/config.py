@@ -28,7 +28,7 @@ class Settings(BaseSettings):
     MODEL_PATH: str = os.getenv("MODEL_PATH", str(Path(__file__).resolve().parents[3] / "models" / "water_segmentation_model.h5"))
 
     # File storage
-    DATA_DIR: str = os.path.join(str(Path(__file__).resolve().parents[2]), "data")
+    DATA_DIR: str = os.path.join(str(Path(__file__).resolve().parents[3]), "data")
     INPUT_DIR: str = os.path.join(DATA_DIR, "input")
     OUTPUT_DIR: str = os.path.join(DATA_DIR, "output")
 

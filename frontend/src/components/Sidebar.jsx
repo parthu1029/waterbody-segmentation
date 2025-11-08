@@ -25,6 +25,8 @@ const Sidebar = ({
   saveMessage,
   onDownloadJPG,
   isDownloadingJPG,
+  fastJpg,
+  setFastJpg,
 }) => {
   const widthClass = collapsed ? 'w-20' : 'w-[380px]';
   return (
@@ -124,6 +126,15 @@ const Sidebar = ({
             >
               Clear
             </button>
+          </div>
+          <div className="mt-2 text-xs text-slate-700 flex items-center gap-2">
+            <input
+              className="accent-[#00b4d8]"
+              type="checkbox"
+              checked={!!fastJpg}
+              onChange={(e) => setFastJpg && setFastJpg(e.target.checked)}
+            />
+            <span>Fast JPG (1500 px)</span>
           </div>
           {saveMessage && (
             <div className="mt-2 text-xs text-slate-600">{saveMessage}</div>

@@ -1,4 +1,5 @@
 import os
+import logging
 import numpy as np
 import rasterio
 from rasterio.transform import from_bounds
@@ -16,6 +17,7 @@ from shapely.geometry import shape as shp_shape
 from datetime import datetime, timedelta
 from PIL import Image
 
+logger = logging.getLogger(__name__)
 class SentinelHubService:
     """Service for interacting with Sentinel Hub API"""
 
@@ -33,7 +35,7 @@ class SentinelHubService:
 
         return config
 
-    async def download_sentinel_data(self, geometry_geojson, time_interval_days=(-30, 0), resolution=10, output_dir='.', date_iso: str | None = None, max_cloud: int | None = None):
+    async def download_sentinel_data(self, geometry_geojson, time_interval_days=(-30, 0), resolution=10, output_dir='.', date_iso: str | None = None, max_cloud: int | None = None, max_px: int | None = None):
         """
         Download Sentinel-2 data for the given GeoJSON geometry.
 
@@ -55,8 +57,10 @@ class SentinelHubService:
 
         # Calculate image size in pixels
         dims = bbox_to_dimensions(bbox_sh, resolution=resolution)
-        scale = (max(dims) / 2500.0) if max(dims) > 2500 else 1.0
+        limit = 2500 if (max_px is None or int(max_px) <= 0) else int(max_px)
+        scale = (max(dims) / float(limit)) if max(dims) > limit else 1.0
         size_px = (max(1, int(round(dims[0] / scale))), max(1, int(round(dims[1] / scale))))
+        logger.info(f"Sentinel request bbox=({minx:.6f},{miny:.6f},{maxx:.6f},{maxy:.6f}) res={resolution} dims={dims} size_px={size_px} max_px={limit} date={date_iso} max_cloud={max_cloud}")
 
         # Define the evalscript for true color RGB + NDWI
         evalscript = """
@@ -75,12 +79,16 @@ class SentinelHubService:
             // Calculate NDWI
             let ndwi = (sample.B03 - 0.5 * sample.B08) / (sample.B03 + sample.B08 + 0.0001);
 
-            // Mask clouds and cloud shadows using SCL
-            let valid = sample.SCL !== 3 && sample.SCL !== 9 && sample.SCL !== 10 && sample.dataMask === 1;
+            // Valid where dataMask is 1 (covered by a scene)
+            let valid = sample.dataMask === 1;
 
             // Return RGB + NDWI + mask
+            let gain = 2.5;
+            let r = Math.min(1.0, sample.B04 * gain);
+            let g = Math.min(1.0, sample.B03 * gain);
+            let b = Math.min(1.0, sample.B02 * gain);
             return {
-                default: [sample.B04, sample.B03, sample.B02, valid ? 1 : 0],
+                default: [r, g, b, valid ? 1 : 0],
                 ndwi: [valid ? ndwi : -1]
             };
         }
@@ -101,7 +109,7 @@ class SentinelHubService:
                     SentinelHubRequest.input_data(
                         data_collection=DataCollection.SENTINEL2_L2A,
                         time_interval=time_interval,
-                        mosaicking_order=MosaickingOrder.LEAST_CC,
+                        mosaicking_order=MosaickingOrder.MOST_RECENT,
                         other_args={
                             'dataFilter': {
                                 'maxCloudCoverage': max_cc_fraction
@@ -128,14 +136,14 @@ class SentinelHubService:
             except Exception:
                 base_dt = datetime.utcnow()
 
-            window_days_candidates = [15, 30, 60]
+            window_days_candidates = [30, 60]
             cloud_candidates = []
             if max_cloud is not None:
                 try:
                     cloud_candidates.append(int(max_cloud))
                 except Exception:
                     pass
-            cloud_candidates += [80, 100]
+            # Only try the requested cloud threshold (or 100 if not provided)
             # Remove dups, clamp to 0..100 preserving order
             seen = set()
             cc_list = []
@@ -152,20 +160,108 @@ class SentinelHubService:
             for wd in window_days_candidates:
                 start_dt = base_dt - timedelta(days=wd)
                 time_interval_tuple = (start_dt.strftime('%Y-%m-%d'), base_dt.strftime('%Y-%m-%d'))
+                logger.debug(f"Trying time_interval_tuple={time_interval_tuple}")
                 # If user didn't supply a cloud limit, try with 100 only
                 tries = cc_list if cc_list else [100]
                 for cc in tries:
                     try:
+                        logger.debug(f"SH try date_window={time_interval_tuple} cc={cc}")
                         request = build_request(time_interval_tuple, cc)
+                        logger.debug(f"Request parameters prepared for SH")
                         dd = request.get_data()
-                        if dd and len(dd) >= 2 and dd[0] is not None and dd[1] is not None:
-                            data = dd
-                            acquisition_date = base_dt.strftime('%Y-%m-%d')
+                        try:
+                            logger.debug(f"Request output summary: count={len(dd)} types={[type(x).__name__ for x in dd]}")
+                        except Exception:
+                            logger.debug("Request output received (summary unavailable)")
+                        if isinstance(dd, list) and len(dd) >= 1 and isinstance(dd[0], dict):
+                            d0 = dd[0]
+                            try:
+                                logger.debug(f"Response keys: {list(d0.keys())}")
+                            except Exception:
+                                pass
+                            rgb = d0.get('default.tif') if d0.get('default.tif') is not None else d0.get('default')
+                            ndw = d0.get('ndwi.tif') if d0.get('ndwi.tif') is not None else d0.get('ndwi')
+                            valid_fraction = 0.0
+                            if rgb is not None and hasattr(rgb, 'ndim'):
+                                try:
+                                    if rgb.ndim == 3:
+                                        if rgb.shape[-1] >= 4:
+                                            alpha = rgb[:, :, 3]
+                                        elif rgb.shape[0] >= 4:
+                                            alpha = rgb[3, :, :]
+                                        else:
+                                            alpha = None
+                                        if alpha is not None and alpha.size > 0:
+                                            valid_fraction = float((alpha > 0).sum()) / float(alpha.size)
+                                except Exception:
+                                    valid_fraction = 0.0
+                            if rgb is not None and ndw is not None and valid_fraction > 0.001:
+                                data = d0
+                                acquisition_date = base_dt.strftime('%Y-%m-%d')
+                                try:
+                                    s = getattr(rgb, 'shape', None)
+                                except Exception:
+                                    s = None
+                                logger.info(f"SH found imagery date={acquisition_date} vf={valid_fraction:.4f} shape={s if s else 'n/a'}")
                             break
-                    except Exception:
+                    except Exception as e:
+                        logger.debug(f"SH attempt failed: {e}")
                         continue
                 if data is not None:
                     break
+            if data is None:
+                tries = cc_list if cc_list else [100]
+                for d in range(1, 22):
+                    for sign in (-1, 1):
+                        test_dt = base_dt + timedelta(days=sign * d)
+                        time_interval_tuple = (test_dt.strftime('%Y-%m-%d'), test_dt.strftime('%Y-%m-%d'))
+                        logger.debug(f"Trying time_interval_tuple={time_interval_tuple}")
+                        for cc in tries:
+                            try:
+                                logger.debug(f"SH try nearest date={time_interval_tuple} cc={cc}")
+                                request = build_request(time_interval_tuple, cc)
+                                logger.debug(f"Request parameters prepared for SH")
+                                dd = request.get_data()
+                                try:
+                                    logger.debug(f"Request output summary: count={len(dd)} types={[type(x).__name__ for x in dd]}")
+                                except Exception:
+                                    logger.debug("Request output received (summary unavailable)")
+                                if isinstance(dd, list) and len(dd) >= 1 and isinstance(dd[0], dict):
+                                    d0 = dd[0]
+                                    try:
+                                        logger.debug(f"Response keys: {list(d0.keys())}")
+                                    except Exception:
+                                        pass
+                                    rgb = d0.get('default.tif') if d0.get('default.tif') is not None else d0.get('default')
+                                    ndw = d0.get('ndwi.tif') if d0.get('ndwi.tif') is not None else d0.get('ndwi')
+                                    valid_fraction = 0.0
+                                    if rgb is not None and hasattr(rgb, 'ndim'):
+                                        try:
+                                            if rgb.ndim == 3:
+                                                if rgb.shape[-1] >= 4:
+                                                    alpha = rgb[:, :, 3]
+                                                elif rgb.shape[0] >= 4:
+                                                    alpha = rgb[3, :, :]
+                                                else:
+                                                    alpha = None
+                                                if alpha is not None and alpha.size > 0:
+                                                    valid_fraction = float((alpha > 0).sum()) / float(alpha.size)
+                                        except Exception:
+                                            valid_fraction = 0.0
+                                    if rgb is not None and ndw is not None and valid_fraction > 0.001:
+                                        data = d0
+                                        acquisition_date = test_dt.strftime('%Y-%m-%d')
+                                        try:
+                                            s = getattr(rgb, 'shape', None)
+                                        except Exception:
+                                            s = None
+                                        logger.info(f"SH selected nearest date={acquisition_date} vf={valid_fraction:.4f} shape={s if s else 'n/a'}")
+                                        break
+                            except Exception as e:
+                                logger.debug(f"SH attempt failed: {e}")
+                                continue
+                        if data is not None:
+                            break
         else:
             # No specific date: use now as end and try windows 30 then 60 days
             end_date = datetime.utcnow()
@@ -176,7 +272,7 @@ class SentinelHubService:
                     cloud_candidates.append(int(max_cloud))
                 except Exception:
                     pass
-            cloud_candidates += [80, 100]
+            cloud_candidates += []
             seen = set()
             cc_list = []
             for v in cloud_candidates:
@@ -194,27 +290,110 @@ class SentinelHubService:
                 tries = cc_list if cc_list else [100]
                 for cc in tries:
                     try:
+                        logger.debug(f"SH try date_window={time_interval_tuple} cc={cc}")
                         request = build_request(time_interval_tuple, cc)
                         dd = request.get_data()
-                        if dd and len(dd) >= 2 and dd[0] is not None and dd[1] is not None:
-                            data = dd
-                            acquisition_date = end_date.strftime('%Y-%m-%d')
+                        if isinstance(dd, list) and len(dd) >= 1 and isinstance(dd[0], dict):
+                            d0 = dd[0]
+                            rgb = d0.get('default.tif') if d0.get('default.tif') is not None else d0.get('default')
+                            ndw = d0.get('ndwi.tif') if d0.get('ndwi.tif') is not None else d0.get('ndwi')
+                            valid_fraction = 0.0
+                            if rgb is not None and hasattr(rgb, 'ndim'):
+                                try:
+                                    if rgb.ndim == 3:
+                                        if rgb.shape[-1] >= 4:
+                                            alpha = rgb[:, :, 3]
+                                        elif rgb.shape[0] >= 4:
+                                            alpha = rgb[3, :, :]
+                                        else:
+                                            alpha = None
+                                        if alpha is not None and alpha.size > 0:
+                                            valid_fraction = float((alpha > 0).sum()) / float(alpha.size)
+                                except Exception:
+                                    valid_fraction = 0.0
+                            if rgb is not None and ndw is not None and valid_fraction > 0.001:
+                                data = d0
+                                acquisition_date = end_date.strftime('%Y-%m-%d')
+                                try:
+                                    s = getattr(rgb, 'shape', None)
+                                except Exception:
+                                    s = None
+                                logger.info(f"SH found imagery date={acquisition_date} vf={valid_fraction:.4f} shape={s if s else 'n/a'}")
                             break
-                    except Exception:
+                    except Exception as e:
+                        logger.debug(f"SH attempt failed: {e}")
                         continue
                 if data is not None:
                     break
+            if data is None:
+                tries = cc_list if cc_list else [100]
+                for d in range(1, 4):
+                    test_dt = end_date - timedelta(days=d)
+                    time_interval_tuple = (test_dt.strftime('%Y-%m-%d'), test_dt.strftime('%Y-%m-%d'))
+                    for cc in tries:
+                        try:
+                            logger.debug(f"SH try nearest date={time_interval_tuple} cc={cc}")
+                            request = build_request(time_interval_tuple, cc)
+                            dd = request.get_data()
+                            if isinstance(dd, list) and len(dd) >= 1 and isinstance(dd[0], dict):
+                                d0 = dd[0]
+                                rgb = d0.get('default.tif') if d0.get('default.tif') is not None else d0.get('default')
+                                ndw = d0.get('ndwi.tif') if d0.get('ndwi.tif') is not None else d0.get('ndwi')
+                                valid_fraction = 0.0
+                                if rgb is not None and hasattr(rgb, 'ndim'):
+                                    try:
+                                        if rgb.ndim == 3:
+                                            if rgb.shape[-1] >= 4:
+                                                alpha = rgb[:, :, 3]
+                                            elif rgb.shape[0] >= 4:
+                                                alpha = rgb[3, :, :]
+                                            else:
+                                                alpha = None
+                                            if alpha is not None and alpha.size > 0:
+                                                valid_fraction = float((alpha > 0).sum()) / float(alpha.size)
+                                    except Exception:
+                                        valid_fraction = 0.0
+                                if rgb is not None and ndw is not None and valid_fraction > 0.001:
+                                    data = d0
+                                    acquisition_date = test_dt.strftime('%Y-%m-%d')
+                                    try:
+                                        s = getattr(rgb, 'shape', None)
+                                    except Exception:
+                                        s = None
+                                    logger.info(f"SH selected nearest date={acquisition_date} vf={valid_fraction:.4f} shape={s if s else 'n/a'}")
+                                break
+                        except Exception as e:
+                            logger.debug(f"SH attempt failed: {e}")
+                            continue
+                    if data is not None:
+                        break
 
         # Validate data before proceeding
-        if not data or len(data) < 2 or data[0] is None or data[1] is None:
+        if not isinstance(data, dict):
+            raise ValueError("No imagery found for the selected time window and cloud coverage filter.")
+        rgb_present = (data.get('default.tif') is not None) or (data.get('default') is not None)
+        ndwi_present = (data.get('ndwi.tif') is not None) or (data.get('ndwi') is not None)
+        if not rgb_present or not ndwi_present:
             raise ValueError("No imagery found for the selected time window and cloud coverage filter.")
 
 
         try:
             os.makedirs(output_dir, exist_ok=True)
+            logger.info(f"Saving outputs to {output_dir}")
 
-            rgb_data = data[0]  # H x W x 4 (R,G,B,mask) floats 0-1
-            ndwi_data = data[1]  # H x W x 1 float NDWI
+            rgb_data = data.get('default.tif') if data.get('default.tif') is not None else data.get('default')
+            ndwi_data = data.get('ndwi.tif') if data.get('ndwi.tif') is not None else data.get('ndwi')
+            try:
+                rgb_shape_before = getattr(rgb_data, 'shape', None)
+            except Exception:
+                rgb_shape_before = None
+            if rgb_data.ndim == 3 and rgb_data.shape[0] == 4 and (rgb_data.shape[-1] != 4):
+                rgb_data = np.transpose(rgb_data, (1, 2, 0))
+            try:
+                rgb_shape_after = getattr(rgb_data, 'shape', None)
+            except Exception:
+                rgb_shape_after = None
+            logger.debug(f"RGB shape before={rgb_shape_before} after={rgb_shape_after}")
 
             # Write GeoTIFFs with georeferencing
             transform = from_bounds(minx, miny, maxx, maxy, width=rgb_data.shape[1], height=rgb_data.shape[0])
@@ -239,28 +418,75 @@ class SentinelHubService:
                 dst.write(rgb_data[:, :, 3], 4)
 
             ndwi_tif_path = os.path.join(output_dir, 'ndwi.tif')
+            try:
+                ndwi_shape_before = getattr(ndwi_data, 'shape', None)
+            except Exception:
+                ndwi_shape_before = None
+            if ndwi_data.ndim == 3:
+                if ndwi_data.shape[2] >= 1:
+                    ndwi_2d = ndwi_data[:, :, 0]
+                elif ndwi_data.shape[0] == 1:
+                    ndwi_2d = ndwi_data[0, :, :]
+                else:
+                    ndwi_2d = np.squeeze(ndwi_data)
+            else:
+                ndwi_2d = ndwi_data
+            try:
+                ndwi_shape_after = getattr(ndwi_2d, 'shape', None)
+            except Exception:
+                ndwi_shape_after = None
+            logger.debug(f"NDWI shape before={ndwi_shape_before} after={ndwi_shape_after}")
             with rasterio.open(
                 ndwi_tif_path,
                 'w',
                 driver='GTiff',
-                height=ndwi_data.shape[0],
-                width=ndwi_data.shape[1],
+                height=ndwi_2d.shape[0],
+                width=ndwi_2d.shape[1],
                 count=1,
                 dtype='float32',
                 crs='EPSG:4326',
                 transform=transform,
             ) as dst:
-                dst.write(ndwi_data[:, :, 0], 1)
+                dst.write(ndwi_2d, 1)
 
-            # Save a PNG quicklook for overlay (scale 0-255, apply alpha)
             rgb_png_path = os.path.join(output_dir, 'sentinel_rgb.png')
-            rgb_uint8 = np.clip(rgb_data[:, :, :3] * 255.0, 0, 255).astype(np.uint8)
-            alpha_uint8 = np.clip(rgb_data[:, :, 3] * 255.0, 0, 255).astype(np.uint8)
+            rgb = rgb_data[:, :, :3]
+            alpha = rgb_data[:, :, 3]
+            m = alpha > 0
+            rgb_adj = rgb.copy()
+            try:
+                stats = []
+                for c in range(3):
+                    vals = rgb[:, :, c][m]
+                    if vals.size > 0:
+                        p2 = float(np.percentile(vals, 2))
+                        p98 = float(np.percentile(vals, 98))
+                        if p98 > p2 + 1e-6:
+                            rgb_adj[:, :, c] = np.clip((rgb[:, :, c] - p2) / (p98 - p2), 0.0, 1.0)
+                        stats.append((p2, p98))
+                if len(stats) == 3:
+                    logger.debug(f"auto_contrast p2,p98 R={stats[0]} G={stats[1]} B={stats[2]}")
+            except Exception as e:
+                logger.debug(f"auto_contrast skipped: {e}")
+            try:
+                gamma = 0.9
+                rgb_adj = np.clip(rgb_adj, 0.0, 1.0) ** gamma
+            except Exception:
+                pass
+            rgb_uint8 = np.clip(rgb_adj * 255.0, 0, 255).astype(np.uint8)
+            alpha_uint8 = np.clip(alpha * 255.0, 0, 255).astype(np.uint8)
             rgba = np.dstack([rgb_uint8, alpha_uint8])
             Image.fromarray(rgba, mode='RGBA').save(rgb_png_path)
 
             rgb_jpg_path = os.path.join(output_dir, 'sentinel_rgb.jpg')
-            Image.fromarray(rgb_uint8, mode='RGB').save(rgb_jpg_path, format='JPEG', quality=95, subsampling=0, optimize=True)
+            try:
+                alpha_f = np.clip(alpha, 0.0, 1.0)
+                rgb_blend = rgb_adj * alpha_f[:, :, None] + (1.0 - alpha_f[:, :, None]) * 1.0  # white background
+                rgb_jpg_uint8 = np.clip(rgb_blend * 255.0, 0, 255).astype(np.uint8)
+            except Exception:
+                rgb_jpg_uint8 = rgb_uint8
+            Image.fromarray(rgb_jpg_uint8, mode='RGB').save(rgb_jpg_path, format='JPEG', quality=95, subsampling=0, optimize=True)
+            logger.info(f"Saved files rgb_tif={rgb_tif_path} ndwi_tif={ndwi_tif_path} rgb_png={rgb_png_path} rgb_jpg={rgb_jpg_path} bounds={minx:.6f},{miny:.6f},{maxx:.6f},{maxy:.6f}")
 
             bounds = [[miny, minx], [maxy, maxx]]  # for Leaflet imageOverlay
 
@@ -274,5 +500,5 @@ class SentinelHubService:
             }
 
         except Exception as e:
-            print(f"Error downloading Sentinel-2 data: {str(e)}")
+            logger.exception(f"Error downloading Sentinel-2 data: {e}")
             raise

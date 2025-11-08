@@ -65,3 +65,7 @@ logs/
 
 instance/
 db.sqlite3
+
+sample*.html
+water_net*.ipynb
+data/

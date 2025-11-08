@@ -1,4 +1,5 @@
 import os
+import logging
 import numpy as np
 try:
     import importlib
@@ -8,6 +9,34 @@ except Exception:
 import rasterio
 from PIL import Image
 import io
+from time import perf_counter
+
+logger = logging.getLogger(__name__)
+
+def dice_coef(y_true, y_pred, smooth=1.0):
+    y_true_f = tf.reshape(y_true, [-1])
+    y_pred_f = tf.reshape(y_pred, [-1])
+    y_pred_f = tf.cast(y_pred_f > 0.5, tf.float32)
+    inter = tf.reduce_sum(y_true_f * y_pred_f)
+    return (2.0 * inter + smooth) / (tf.reduce_sum(y_true_f) + tf.reduce_sum(y_pred_f) + smooth)
+
+def iou_metric(y_true, y_pred, smooth=1.0):
+    y_true_f = tf.reshape(y_true, [-1])
+    y_pred_f = tf.reshape(y_pred, [-1])
+    y_pred_f = tf.cast(y_pred_f > 0.5, tf.float32)
+    inter = tf.reduce_sum(y_true_f * y_pred_f)
+    union = tf.reduce_sum(y_true_f) + tf.reduce_sum(y_pred_f) - inter
+    return (inter + smooth) / (union + smooth)
+
+_bce = None if tf is None else tf.keras.losses.BinaryCrossentropy()
+def dice_loss(y_true, y_pred, smooth=1.0):
+    y_true_f = tf.reshape(y_true, [-1])
+    y_pred_f = tf.reshape(y_pred, [-1])
+    inter = tf.reduce_sum(y_true_f * y_pred_f)
+    return 1.0 - ((2.0 * inter + smooth) / (tf.reduce_sum(y_true_f) + tf.reduce_sum(y_pred_f) + smooth))
+
+def bce_dice_loss(y_true, y_pred):
+    return (_bce(y_true, y_pred) if _bce is not None else 0.0) + dice_loss(y_true, y_pred)
 
 class ModelInference:
     """Handles model loading and inference for water segmentation"""
@@ -30,19 +59,30 @@ class ModelInference:
         """Load the TensorFlow model"""
         try:
             if tf is None:
-                print("TensorFlow not available; skipping model load. Falling back to NDWI threshold.")
+                logger.warning("TensorFlow not available; skipping model load. Falling back to NDWI threshold.")
                 self.model = None
                 return
             if not os.path.exists(self.model_path):
-                print(f"Warning: Model not found at {self.model_path}")
+                logger.warning(f"Model not found at {self.model_path}")
                 return
                 
-            self.model = tf.keras.models.load_model(self.model_path, compile=False)
-            print(f"Model loaded successfully from {self.model_path}")
-            self.model.summary()
+            self.model = tf.keras.models.load_model(
+                self.model_path,
+                custom_objects={
+                    "bce_dice_loss": bce_dice_loss,
+                    "dice_coef": dice_coef,
+                    "iou_metric": iou_metric,
+                },
+                compile=False,
+            )
+            logger.info(f"Model loaded successfully from {self.model_path}")
+            try:
+                self.model.summary(print_fn=lambda s: logger.info(s))
+            except Exception:
+                pass
             
         except Exception as e:
-            print(f"Error loading model: {str(e)}")
+            logger.exception(f"Error loading model: {e}")
             self.model = None
     
     def preprocess_image(self, image_path):
@@ -56,10 +96,10 @@ class ModelInference:
             Preprocessed image as a numpy array
         """
         try:
-            # Read the image using rasterio
+            logger.info(f"preprocess open {image_path}")
             with rasterio.open(image_path) as src:
-                # Read the first 3 bands (RGB)
-                image = src.read([1, 2, 3])  # shape (C,H,W)
+                image = src.read([1, 2, 3])
+                logger.debug(f"read bands shape={image.shape}")
 
                 # Convert to float32
                 image = image.astype(np.float32)
@@ -80,10 +120,11 @@ class ModelInference:
                 # Add batch dimension
                 image = tf.expand_dims(image, axis=0)
 
+                logger.info(f"preprocess done out_shape={tuple(image.shape)}")
                 return image
                 
         except Exception as e:
-            print(f"Error preprocessing image: {str(e)}")
+            logger.exception(f"Error preprocessing image: {e}")
             raise
     
     def predict(self, image):
@@ -100,8 +141,10 @@ class ModelInference:
             raise ValueError("Model not loaded. Cannot perform inference.")
             
         try:
-            # Run inference
-            prediction = self.model.predict(image)
+            t0 = perf_counter()
+            logger.info("inference predict start")
+            prediction = self.model.predict(image, verbose=1)
+            logger.info(f"inference predict done in {perf_counter()-t0:.2f}s")
             
             # Remove batch dimension and get the first (and only) prediction
             mask = prediction[0]
@@ -112,7 +155,7 @@ class ModelInference:
             return binary_mask
             
         except Exception as e:
-            print(f"Error during prediction: {str(e)}")
+            logger.exception(f"Error during prediction: {e}")
             raise
     
     @staticmethod
@@ -132,10 +175,10 @@ class ModelInference:
             mask_image = Image.fromarray(mask_uint8.squeeze(), mode='L')
             mask_image.save(output_path, 'PNG')
             
-            print(f"Mask saved to {output_path}")
+            logger.info(f"Mask saved to {output_path}")
             
         except Exception as e:
-            print(f"Error saving mask: {str(e)}")
+            logger.exception(f"Error saving mask: {e}")
             raise
 
     @staticmethod
@@ -157,9 +200,9 @@ class ModelInference:
             rgba[m > 0, 2] = color[2]
             rgba[m > 0, 3] = color[3]
             Image.fromarray(rgba, mode='RGBA').save(output_path, 'PNG')
-            print(f"Overlay mask saved to {output_path}")
+            logger.info(f"Overlay mask saved to {output_path}")
         except Exception as e:
-            print(f"Error saving overlay mask: {str(e)}")
+            logger.exception(f"Error saving overlay mask: {e}")
             raise
     
     def calculate_water_statistics(self, mask, pixel_size=10):
